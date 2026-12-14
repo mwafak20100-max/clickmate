@@ -11,13 +11,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Fetch ClickMate.apk from the release asset
-        run: curl -sSL -o ClickMate.apk "https://github.com/mwafak20100-max/clickmate/releases/download/v1.0/ClickMate.apk"
+      - name: Fetch ClickMate.apk from the v1.1 release asset
+        run: curl -sSL -o ClickMate.apk "https://github.com/mwafak20100-max/clickmate/releases/download/v1.1/ClickMate.apk"
       - name: Commit it to main
         run: |
           ls -l ClickMate.apk
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add ClickMate.apk
-          git commit -m "Add ClickMate.apk" || echo "nothing to commit"
+          git commit -m "Update ClickMate.apk to the signed v1.1 build" || echo "nothing to commit"
           git push
