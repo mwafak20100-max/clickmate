@@ -1,0 +1,122 @@
+name: site-program-check2
+# After the LIEF header rebuild the programs get past the loader but fail with
+# ERROR_SXS_CANT_GEN_ACTCTX (14001), so the embedded manifest is the next
+# suspect. This job rewrites the manifest with mt.exe and starts each copy.
+on:
+  push:
+    paths:
+      - '.github/workflows/site-program-check2.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rebuild headers, rewrite manifests, start each copy
+        shell: pwsh
+        run: |
+          python -m pip install --quiet lief
+          New-Item -ItemType Directory -Force -Path .audit, work, fixed | Out-Null
+          $mt = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter mt.exe -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -match 'x64' } | Select-Object -First 1
+          Write-Host "mt: $($mt.FullName)"
+          @'
+          <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+          <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+            <assemblyIdentity type="win32" name="App" version="1.0.0.0" processorArchitecture="amd64"/>
+            <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges>
+              <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+            </requestedPrivileges></security></trustInfo>
+          </assembly>
+          '@ | Set-Content -Encoding utf8 work/minimal.manifest
+          $progs = @(
+            'dupfinder/DupFinder.exe','jpg2pdf/JPG2PDF.exe','resizemate/ResizeMate.exe',
+            'pdfmate/PDFMate.exe','pdfslim/PdfSlim.exe','pdftarget/PdfTarget.exe',
+            'collagekit/CollageKit.exe','gridsplit/GridSplit.exe','shredmate/ShredMate.exe',
+            'sizefit/SizeFit.exe','toneclip/ToneClip.exe','imagemate/ImageMate.exe',
+            'invoicemate/InvoiceMate.exe','dupshift/DupShift.exe','audioshift/AudioShift.exe',
+            'cueshift/CueShift.exe','nameshift/NameShift.exe','pdftoimages/PdfToImages.exe',
+            'picstopdf/PicsToPdf.exe','pdfpages/PdfPages.exe','audiomate/AudioMate.exe',
+            'squeezemate/SqueezeMate.exe','videosqueeze/VideoSqueeze.exe',
+            'videotrim/VideoTrim.exe','videogif/VideoGif.exe'
+          )
+          $progs | Set-Content -Encoding ascii work/progs.txt
+          @'
+          import os, subprocess, urllib.request
+          import lief
+
+          BASE = "https://tools-library.pages.dev/"
+          os.makedirs("work/raw", exist_ok=True)
+          os.makedirs("fixed", exist_ok=True)
+          lines = []
+
+          def fetch(rel):
+              out = os.path.join("work/raw", rel.replace("/", "_"))
+              req = urllib.request.Request(BASE + rel, headers={"User-Agent": "Mozilla/5.0"})
+              with urllib.request.urlopen(req, timeout=180) as r, open(out, "wb") as f:
+                  f.write(r.read())
+              return out
+
+          def try_start(path):
+              try:
+                  p = subprocess.Popen([path])
+              except Exception as e:
+                  return "FAILED " + str(e)[:100]
+              try:
+                  p.wait(timeout=12)
+                  return "EXITED code=%s" % p.returncode
+              except subprocess.TimeoutExpired:
+                  p.kill()
+                  return "RUNNING"
+
+          for rel in [l.strip() for l in open("work/progs.txt") if l.strip()]:
+              name = os.path.basename(rel)[:-4]
+              try:
+                  raw = fetch(rel)
+              except Exception as e:
+                  lines.append("%s : DOWNLOAD FAILED %s" % (name, e))
+                  continue
+              out = os.path.join("fixed", os.path.basename(raw))
+              try:
+                  pe = lief.PE.parse(raw)
+                  opt = pe.optional_header
+                  fh = pe.header
+                  e = pe.dos_header.addressof_new_exeheader
+                  want = (e + 4 + 20 + fh.sizeof_optional_header + fh.numberof_sections * 40 + opt.file_alignment - 1) // opt.file_alignment * opt.file_alignment
+                  opt.sizeof_headers = want
+                  try:
+                      pe.write(out)
+                  except Exception:
+                      b = lief.PE.Builder(pe)
+                      b.build()
+                      b.write(out)
+              except Exception as ex:
+                  lines.append("%s : REBUILD ERROR %s" % (name, str(ex)[:120]))
+                  continue
+              lines.append("%s : header-only=%s" % (name, try_start(out)))
+              # rewrite the manifest with mt.exe
+              mt = os.environ.get("MT_PATH", "")
+              if mt:
+                  r = subprocess.run([mt, "-nologo", "-manifest", "work/minimal.manifest",
+                                      "-outputresource:%s;#1" % out],
+                                     capture_output=True, text=True)
+                  lines.append("%s : mt rc=%s %s" % (name, r.returncode, (r.stdout + r.stderr).strip()[:160]))
+                  lines.append("%s : with-manifest=%s" % (name, try_start(out)))
+
+          open(".audit/site-program-check2.txt", "w", encoding="utf-8").write("\n".join(lines) + "\n")
+          print("\n".join(lines))
+          '@ | Set-Content -Encoding utf8 work/check2.py
+          $env:MT_PATH = $mt.FullName
+          python work/check2.py
+      - name: Commit the report
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          rm -rf work
+          git add -A
+          git commit -m "Site program manifest check" || echo "nothing to commit"
+          git push || echo "push failed"
