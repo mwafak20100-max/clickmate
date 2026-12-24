@@ -1,0 +1,102 @@
+name: site-program-check
+# Harness: pull the site's Windows programs, rebuild each PE header with LIEF,
+# start every copy on a real Windows runner, and commit the results here.
+on:
+  push:
+    paths:
+      - '.github/workflows/site-program-check.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch, rebuild and start every program
+        shell: pwsh
+        run: |
+          python -m pip install --quiet lief pefile
+          New-Item -ItemType Directory -Force -Path .audit, work, fixed | Out-Null
+          $progs = @(
+            'clickmate/ClickMate.exe','dupfinder/DupFinder.exe','jpg2pdf/JPG2PDF.exe',
+            'resizemate/ResizeMate.exe','pdfmate/PDFMate.exe','pdfslim/PdfSlim.exe',
+            'pdftarget/PdfTarget.exe','collagekit/CollageKit.exe','gridsplit/GridSplit.exe',
+            'shredmate/ShredMate.exe','sizefit/SizeFit.exe','toneclip/ToneClip.exe',
+            'imagemate/ImageMate.exe','invoicemate/InvoiceMate.exe','dupshift/DupShift.exe',
+            'audioshift/AudioShift.exe','cueshift/CueShift.exe','nameshift/NameShift.exe',
+            'pdftoimages/PdfToImages.exe','picstopdf/PicsToPdf.exe','pdfpages/PdfPages.exe',
+            'audiomate/AudioMate.exe','squeezemate/SqueezeMate.exe','videosqueeze/VideoSqueeze.exe',
+            'videotrim/VideoTrim.exe','videogif/VideoGif.exe'
+          )
+          $progs | Set-Content -Encoding ascii work/progs.txt
+          @'
+          import os, shutil, subprocess, urllib.request
+          import lief
+
+          BASE = "https://tools-library.pages.dev/"
+          os.makedirs("work/raw", exist_ok=True)
+          os.makedirs("fixed", exist_ok=True)
+          lines = []
+
+          def fetch(rel):
+              out = os.path.join("work/raw", rel.replace("/", "_"))
+              req = urllib.request.Request(BASE + rel, headers={"User-Agent": "Mozilla/5.0"})
+              with urllib.request.urlopen(req, timeout=120) as r, open(out, "wb") as f:
+                  f.write(r.read())
+              return out
+
+          def try_start(path):
+              try:
+                  p = subprocess.Popen([path])
+              except Exception as e:
+                  return "FAILED " + str(e)[:120]
+              try:
+                  p.wait(timeout=12)
+                  return "EXITED code=%s" % p.returncode
+              except subprocess.TimeoutExpired:
+                  p.kill()
+                  return "RUNNING"
+
+          for rel in [l.strip() for l in open("work/progs.txt") if l.strip()]:
+              name = os.path.basename(rel)[:-4]
+              try:
+                  raw = fetch(rel)
+              except Exception as e:
+                  lines.append("%s : DOWNLOAD FAILED %s" % (name, e))
+                  continue
+              original = try_start(raw)
+              out = os.path.join("fixed", os.path.basename(raw))
+              status = ""
+              try:
+                  pe = lief.PE.parse(raw)
+                  opt = pe.optional_header
+                  fh = pe.header
+                  e = pe.dos_header.addressof_new_exeheader
+                  want = (e + 4 + 20 + fh.sizeof_optional_header + fh.numberof_sections * 40 + opt.file_alignment - 1) // opt.file_alignment * opt.file_alignment
+                  opt.sizeof_headers = want
+                  try:
+                      pe.write(out)
+                  except Exception:
+                      b = lief.PE.Builder(pe)
+                      b.build()
+                      b.write(out)
+                  status = try_start(out)
+              except Exception as ex:
+                  status = "REBUILD ERROR " + str(ex)[:120]
+              lines.append("%s : original=%s | rebuilt=%s" % (name, original, status))
+
+          open(".audit/site-program-check.txt", "w", encoding="utf-8").write("\n".join(lines) + "\n")
+          print("\n".join(lines))
+          '@ | Set-Content -Encoding utf8 work/check.py
+          python work/check.py
+      - name: Commit the report
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          rm -rf work
+          git add -A
+          git commit -m "Site program launch check" || echo "nothing to commit"
+          git push || echo "push failed"
