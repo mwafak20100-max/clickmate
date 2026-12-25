@@ -1,18 +1,19 @@
 name: android-screenshots
 
-# Installs the published ClickMate.apk on an Android 11 emulator and captures
-# real screenshots of the app for the store listings. Manual only.
+# Installs the published ClickMate.apk on an Android 11 emulator, captures real
+# screenshots of the app and commits them to docs/screenshots/ so they can be
+# used on the store listings without logging in anywhere.
 on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   shots:
     name: Capture ClickMate screens on Android 11
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
 
@@ -41,50 +42,67 @@ jobs:
           disable-animations: true
           script: |
             set -x
-            mkdir -p shots
-            adb install -r ClickMate.apk
-            adb shell am start -n com.mwafak.clickmate/.MainActivity
+            mkdir -p docs/screenshots
+            adb install -r ClickMate.apk || adb install -t ClickMate.apk
+            adb shell am start -n com.mwafak.clickmate/.MainActivity || true
             sleep 8
-            adb exec-out screencap -p > shots/01-main.png
-            adb shell uiautomator dump /sdcard/ui.xml
-            adb pull /sdcard/ui.xml shots/ui-main.xml
-            cat shots/ui-main.xml
-            python3 - <<'PY'
-            import re, subprocess
-            xml = open('shots/ui-main.xml', encoding='utf-8', errors='ignore').read()
+            adb exec-out screencap -p > docs/screenshots/01-main.png || true
+            for i in 1 2 3; do
+              adb shell uiautomator dump --compressed /sdcard/ui.xml >/dev/null 2>&1 && break
+              sleep 4
+            done
+            adb pull /sdcard/ui.xml docs/screenshots/ui-main.xml || true
+            python3 - <<'PY' || true
+            import re, subprocess, os
+            path = 'docs/screenshots/ui-main.xml'
+            if not os.path.exists(path):
+                print('no ui dump')
+                raise SystemExit(0)
+            xml = open(path, encoding='utf-8', errors='ignore').read()
             nodes = re.findall(r'<node[^>]*>', xml)
-            texts = []
+            items = []
             for n in nodes:
                 t = re.search(r'text="([^"]*)"', n)
+                d = re.search(r'content-desc="([^"]*)"', n)
                 b = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', n)
-                c = re.search(r'class="([^"]*)"', n)
-                if t and b and t.group(1).strip():
-                    texts.append((t.group(1).strip(), b.groups(), c.group(1) if c else ''))
-            for t in texts:
-                print('NODE', t[0], t[1], t[2])
+                if b:
+                    label = (t.group(1) if t else '') + ' ' + (d.group(1) if d else '')
+                    items.append((label.strip(), tuple(map(int, b.groups()))))
+            for label, bounds in items:
+                print('NODE', repr(label), bounds)
             def tap(pred, name):
-                for txt, (x1, y1, x2, y2), cls in texts:
-                    if pred(txt):
-                        cx, cy = (int(x1) + int(x2)) // 2, (int(y1) + int(y2)) // 2
-                        print('TAP', txt, cx, cy, '->', name)
+                for label, (x1, y1, x2, y2) in items:
+                    if pred(label.lower()):
+                        cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+                        print('TAP', name, label, cx, cy)
                         subprocess.run(['adb', 'shell', 'input', 'tap', str(cx), str(cy)], check=False)
                         return True
                 return False
-            tap(lambda s: ('start' in s.lower() or 'ابدأ' in s or 'تشغيل' in s or 'pick' in s.lower() or 'اختار' in s), 'primary')
+            hit = tap(lambda s: any(k in s for k in ['start', 'ابدأ', 'تشغيل', 'pick', 'اختار', 'point', 'نقطة']), 'primary')
+            if not hit:
+                print('no matching control, tapping the middle of the screen')
+                subprocess.run(['adb', 'shell', 'input', 'tap', '540', '1200'], check=False)
             PY
-            sleep 4
-            adb exec-out screencap -p > shots/02-after-tap.png
-            adb shell uiautomator dump /sdcard/ui2.xml
-            adb pull /sdcard/ui2.xml shots/ui-after.xml || true
-            adb shell am start -a android.settings.ACCESSIBILITY_SETTINGS
             sleep 5
-            adb exec-out screencap -p > shots/03-accessibility.png
-            ls -l shots
+            adb exec-out screencap -p > docs/screenshots/02-after-tap.png || true
+            adb shell am start -a android.settings.ACCESSIBILITY_SETTINGS || true
+            sleep 6
+            adb exec-out screencap -p > docs/screenshots/03-accessibility.png || true
+            ls -l docs/screenshots || true
 
-      - name: Keep the screenshots
+      - name: Commit the screenshots
+        if: always()
+        run: |
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          git add docs/screenshots || true
+          git commit -m "ClickMate Android screenshots from the emulator" || echo "nothing to commit"
+          git push || echo "push failed"
+
+      - name: Keep the screenshots as an artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: clickmate-shots
-          path: shots/
+          path: docs/screenshots/
           if-no-files-found: warn
